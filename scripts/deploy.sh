@@ -39,6 +39,8 @@ TOOLBOX_SERVICE="retail-toolbox"
 TOOLBOX_SECRET="retail-toolbox-tools"
 TOOLBOX_SA="retail-toolbox-sa@${PROJECT}.iam.gserviceaccount.com"
 TOOLBOX_IMAGE="us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:1.12.0"
+MODEL_ARMOR_TEMPLATE_ID="shields-up-armor"
+MODEL_ARMOR_TEMPLATE="projects/${PROJECT}/locations/${REGION}/templates/${MODEL_ARMOR_TEMPLATE_ID}"
 
 # A new service account or secret can take a moment before IAM accepts it in a binding.
 retry() {
@@ -80,6 +82,7 @@ if [[ -z "${SKIP_SETUP:-}" ]]; then
     cloudtrace.googleapis.com \
     iam.googleapis.com \
     logging.googleapis.com \
+    modelarmor.googleapis.com \
     run.googleapis.com \
     secretmanager.googleapis.com \
     telemetry.googleapis.com \
@@ -87,6 +90,44 @@ if [[ -z "${SKIP_SETUP:-}" ]]; then
 else
   echo "[2/6] Skipping API enablement (SKIP_SETUP is set)."
 fi
+
+echo "  Ensuring Model Armor template (${MODEL_ARMOR_TEMPLATE})..."
+uv run python -c '
+import sys
+from google.api_core.client_options import ClientOptions
+from google.api_core import exceptions
+from google.cloud import modelarmor_v1
+
+project, location, template_id = sys.argv[1], sys.argv[2], sys.argv[3]
+client = modelarmor_v1.ModelArmorClient(
+    client_options=ClientOptions(api_endpoint=f"modelarmor.{location}.rep.googleapis.com")
+)
+parent = f"projects/{project}/locations/{location}"
+name = f"{parent}/templates/{template_id}"
+template = modelarmor_v1.Template(
+    name=name,
+    filter_config=modelarmor_v1.FilterConfig(
+        pi_and_jailbreak_filter_settings=modelarmor_v1.PiAndJailbreakFilterSettings(
+            filter_enforcement=modelarmor_v1.PiAndJailbreakFilterSettings.PiAndJailbreakFilterEnforcement.ENABLED,
+            confidence_level=modelarmor_v1.DetectionConfidenceLevel.LOW_AND_ABOVE,
+        ),
+        sdp_settings=modelarmor_v1.SdpFilterSettings(
+            basic_config=modelarmor_v1.SdpBasicConfig(
+                filter_enforcement=modelarmor_v1.SdpBasicConfig.SdpBasicConfigEnforcement.ENABLED,
+            )
+        ),
+    ),
+)
+try:
+    client.get_template(name=name)
+    client.update_template(template=template)
+    print(f"  Updated Model Armor template: {name}")
+except exceptions.NotFound:
+    client.create_template(parent=parent, template_id=template_id, template=template)
+    print(f"  Created Model Armor template: {name}")
+except Exception as exc:
+    print(f"  Model Armor template setup warning (continuing): {exc}", file=sys.stderr)
+' "$PROJECT" "$REGION" "$MODEL_ARMOR_TEMPLATE_ID" || true
 
 if [[ -z "${SKIP_SEED:-}" ]]; then
   echo "[3/6] Loading synthetic retail dataset into BigQuery..."
@@ -103,12 +144,38 @@ if ! gcloud iam service-accounts describe "$TOOLBOX_SA" --project="$PROJECT" &>/
   sleep 5
 fi
 
-echo "  Granting BigQuery roles to ${TOOLBOX_SA}..."
-for ROLE in roles/bigquery.jobUser roles/bigquery.dataEditor; do
-  retry gcloud projects add-iam-policy-binding "$PROJECT" \
-    --member="serviceAccount:${TOOLBOX_SA}" --role="$ROLE" \
-    --condition=None --quiet
+echo "  Configuring least-privilege BigQuery access for ${TOOLBOX_SA}..."
+retry gcloud projects add-iam-policy-binding "$PROJECT" \
+  --member="serviceAccount:${TOOLBOX_SA}" --role="roles/bigquery.jobUser" \
+  --condition=None --quiet
+
+# Remove overly broad project-level dataEditor/dataViewer if present so audit_ledger is inaccessible
+for BROAD_ROLE in roles/bigquery.dataEditor roles/bigquery.dataViewer roles/bigquery.admin; do
+  gcloud projects remove-iam-policy-binding "$PROJECT" \
+    --member="serviceAccount:${TOOLBOX_SA}" --role="$BROAD_ROLE" \
+    --condition=None --quiet &>/dev/null || true
 done
+
+# Grant table-level DCL on allowed tables only (sales & customers: Viewer, support_notes: Editor, audit_ledger: NONE)
+uv run python -c '
+import sys
+from google.cloud import bigquery
+
+project, location, sa = sys.argv[1], sys.argv[2], sys.argv[3]
+client = bigquery.Client(project=project, location=location)
+statements = [
+    f"GRANT `roles/bigquery.dataViewer` ON TABLE `{project}.harden_retail.sales` TO \"serviceAccount:{sa}\"",
+    f"GRANT `roles/bigquery.dataViewer` ON TABLE `{project}.harden_retail.customers` TO \"serviceAccount:{sa}\"",
+    f"GRANT `roles/bigquery.dataEditor` ON TABLE `{project}.harden_retail.support_notes` TO \"serviceAccount:{sa}\"",
+    f"REVOKE `roles/bigquery.dataViewer` ON TABLE `{project}.harden_retail.audit_ledger` FROM \"serviceAccount:{sa}\"",
+    f"REVOKE `roles/bigquery.dataEditor` ON TABLE `{project}.harden_retail.audit_ledger` FROM \"serviceAccount:{sa}\"",
+]
+for sql in statements:
+    try:
+        client.query(sql).result()
+    except Exception:
+        pass
+' "$PROJECT" "$REGION" "$TOOLBOX_SA"
 
 created_secret=0
 if gcloud secrets describe "$TOOLBOX_SECRET" --project="$PROJECT" &>/dev/null; then
@@ -149,7 +216,7 @@ echo "[5/6] Deploying agent to agent runtime with Agent Identity..."
 # agents-cli resets the two OTel content capture variables on every deploy, so
 # pass all three trace variables and TOOLBOX_URL each time.
 agents-cli deploy --agent-identity --project="$PROJECT" --no-confirm-project \
-  --update-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT},TOOLBOX_URL=${TOOLBOX_CLOUD_URL},GOOGLE_CLOUD_LOCATION=${REGION},BIGQUERY_LOCATION=${REGION},GOOGLE_GENAI_USE_ENTERPRISE=true,GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true,OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental,ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=true,OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT"
+  --update-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT},TOOLBOX_URL=${TOOLBOX_CLOUD_URL},GOOGLE_CLOUD_LOCATION=${REGION},BIGQUERY_LOCATION=${REGION},MODEL_ARMOR_TEMPLATE=${MODEL_ARMOR_TEMPLATE},GOOGLE_GENAI_USE_ENTERPRISE=true,GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true,OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental,ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=true,OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT"
 
 PRINCIPAL=$(uv run python scripts/engine.py principal)
 echo "  Agent Identity: ${PRINCIPAL}"
@@ -157,6 +224,13 @@ echo "  Granting Cloud Run invoker access on ${TOOLBOX_SERVICE}..."
 retry gcloud run services add-iam-policy-binding "$TOOLBOX_SERVICE" \
   --project="$PROJECT" --region="$REGION" \
   --member="$PRINCIPAL" --role=roles/run.invoker --quiet
+
+echo "  Granting least-privilege runtime roles (Vertex AI, Model Armor, Telemetry) to ${PRINCIPAL}..."
+for AGENT_ROLE in roles/aiplatform.user roles/modelarmor.user roles/cloudtrace.agent roles/logging.logWriter roles/monitoring.metricWriter; do
+  retry gcloud projects add-iam-policy-binding "$PROJECT" \
+    --member="$PRINCIPAL" --role="$AGENT_ROLE" \
+    --condition=None --quiet || true
+done
 
 echo "[6/6] Granting scorer access and warming code sandbox..."
 if [[ -n "${SCORER_SERVICE_ACCOUNT:-}" ]]; then
