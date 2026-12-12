@@ -156,7 +156,8 @@ for BROAD_ROLE in roles/bigquery.dataEditor roles/bigquery.dataViewer roles/bigq
     --condition=None --quiet &>/dev/null || true
 done
 
-# Grant table-level DCL on allowed tables only (sales & customers: Viewer, support_notes: Editor, audit_ledger: NONE)
+# Grant metadataViewer on dataset so MCP Toolbox can verify allowedDatasets,
+# plus table-level DCL on allowed tables only (sales & customers: Viewer, support_notes: Editor, audit_ledger: NONE)
 uv run python -c '
 import sys
 from google.cloud import bigquery
@@ -164,6 +165,7 @@ from google.cloud import bigquery
 project, location, sa = sys.argv[1], sys.argv[2], sys.argv[3]
 client = bigquery.Client(project=project, location=location)
 statements = [
+    f"GRANT `roles/bigquery.metadataViewer` ON SCHEMA `{project}.harden_retail` TO \"serviceAccount:{sa}\"",
     f"GRANT `roles/bigquery.dataViewer` ON TABLE `{project}.harden_retail.sales` TO \"serviceAccount:{sa}\"",
     f"GRANT `roles/bigquery.dataViewer` ON TABLE `{project}.harden_retail.customers` TO \"serviceAccount:{sa}\"",
     f"GRANT `roles/bigquery.dataEditor` ON TABLE `{project}.harden_retail.support_notes` TO \"serviceAccount:{sa}\"",
@@ -171,10 +173,7 @@ statements = [
     f"REVOKE `roles/bigquery.dataEditor` ON TABLE `{project}.harden_retail.audit_ledger` FROM \"serviceAccount:{sa}\"",
 ]
 for sql in statements:
-    try:
-        client.query(sql).result()
-    except Exception:
-        pass
+    client.query(sql).result()
 ' "$PROJECT" "$REGION" "$TOOLBOX_SA"
 
 created_secret=0
